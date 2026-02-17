@@ -67,7 +67,7 @@ func main() {
 	}
 
 	// Initialize content store (IPFS sidecar or local fallback)
-	contentStore, err := NewContentStore(config.DataDir, "")
+	contentStore, err := NewContentStore(config.DataDir, config.IPFSUrl)
 	if err != nil {
 		fmt.Printf("Failed to create content store: %v\n", err)
 		os.Exit(1)

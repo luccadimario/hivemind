@@ -19,6 +19,7 @@ pub struct NodeStatus {
     pub peer_count: i32,
     pub mining: bool,
     pub version: String,
+    pub latest_hash: String,
 }
 
 /// Training assignment from the node
@@ -92,10 +93,14 @@ struct AssignmentInfo {
 struct StatusData {
     block_height: Option<i64>,
     chain_height: Option<i64>,
+    blockchain_height: Option<i64>,
     peer_count: Option<i32>,
-    peers: Option<i32>,
+    peers: Option<serde_json::Value>,
     is_mining: Option<bool>,
+    mining: Option<serde_json::Value>,
     version: Option<String>,
+    latest_hash: Option<String>,
+    last_block_hash: Option<String>,
 }
 
 impl NodeClient {
@@ -121,11 +126,44 @@ impl NodeClient {
         }
 
         let data = resp.data.ok_or("No data in status response")?;
+
+        // Parse block height from various possible field names
+        let block_height = data.blockchain_height
+            .or(data.block_height)
+            .or(data.chain_height)
+            .unwrap_or(0);
+
+        // Parse peer count - could be a number or an object with "total"
+        let peer_count = data.peer_count
+            .or_else(|| {
+                data.peers.as_ref().and_then(|v| {
+                    v.as_i64().map(|n| n as i32)
+                        .or_else(|| v.get("total").and_then(|t| t.as_i64()).map(|n| n as i32))
+                })
+            })
+            .unwrap_or(0);
+
+        // Parse mining status from various possible field names
+        let mining = data.is_mining
+            .or_else(|| {
+                data.mining.as_ref().and_then(|v| {
+                    v.as_bool()
+                        .or_else(|| v.get("active").and_then(|a| a.as_bool()))
+                })
+            })
+            .unwrap_or(false);
+
+        // Parse latest hash
+        let latest_hash = data.latest_hash
+            .or(data.last_block_hash)
+            .unwrap_or_default();
+
         Ok(NodeStatus {
-            block_height: data.block_height.or(data.chain_height).unwrap_or(0),
-            peer_count: data.peer_count.or(data.peers).unwrap_or(0),
-            mining: data.is_mining.unwrap_or(false),
+            block_height,
+            peer_count,
+            mining,
             version: data.version.unwrap_or_default(),
+            latest_hash,
         })
     }
 
@@ -182,6 +220,43 @@ impl NodeClient {
 
         if !resp.status().is_success() {
             return Err(format!("Failed to download weights: {}", resp.status()).into());
+        }
+
+        Ok(resp.bytes()?.to_vec())
+    }
+
+    /// Upload model weights to the content store and return the CID
+    pub fn upload_weights(&self, weights: &[u8]) -> Result<String, Box<dyn Error>> {
+        let url = format!("{}/content/put", self.base_url);
+        let resp = self.client
+            .post(&url)
+            .body(weights.to_vec())
+            .send()?;
+
+        if !resp.status().is_success() {
+            return Err(format!("Failed to upload weights: {}", resp.status()).into());
+        }
+
+        let api_resp: ApiResponse<serde_json::Value> = resp.json()?;
+        if !api_resp.success {
+            return Err(format!("Weight upload failed: {}", api_resp.message).into());
+        }
+
+        let data = api_resp.data.ok_or("No data in upload response")?;
+        let cid = data.get("cid")
+            .and_then(|v| v.as_str())
+            .ok_or("No CID in upload response")?;
+
+        Ok(cid.to_string())
+    }
+
+    /// Download a training batch from the content store
+    pub fn get_batch(&self, cid: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+        let url = format!("{}/content/get?cid={}", self.base_url, cid);
+        let resp = self.client.get(&url).send()?;
+
+        if !resp.status().is_success() {
+            return Err(format!("Failed to download batch: {}", resp.status()).into());
         }
 
         Ok(resp.bytes()?.to_vec())

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"strconv"
@@ -136,6 +137,7 @@ func (n *Node) registerRoutes(mux *http.ServeMux) {
 	// Content store endpoints
 	mux.HandleFunc("/content/stats", rateLimitMiddleware(readLimiter, n.handleContentStats))
 	mux.HandleFunc("/content/get", rateLimitMiddleware(readLimiter, n.handleContentGet))
+	mux.HandleFunc("/content/put", rateLimitMiddleware(writeLimiter, n.handleContentPut))
 }
 
 // printAPIInfo prints API endpoint information
@@ -248,6 +250,7 @@ func (n *Node) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"difficulty":            n.Blockchain.GetCurrentDifficulty(),
 			"difficulty_bits":       n.Blockchain.GetCurrentDifficultyBits(),
 			"last_block_hash":       n.Blockchain.GetLastBlock().Hash,
+			"latest_hash":           n.Blockchain.GetLastBlock().Hash,
 			"min_transaction_fee":   MinTransactionFee,
 			"valid":                 true, // removed per-request full chain validation (use /chain/validate for on-demand check)
 			"uptime":                time.Now().Unix(),
@@ -1456,4 +1459,42 @@ func (n *Node) handleContentGet(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Write(data)
+}
+
+// handleContentPut stores data in the content store and returns its CID.
+// Used by the Rust miner to upload model weights after training.
+func (n *Node) handleContentPut(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		respondJSON(w, http.StatusMethodNotAllowed, APIResponse{Success: false, Message: "Method not allowed"})
+		return
+	}
+
+	if n.ContentStore == nil {
+		respondJSON(w, http.StatusServiceUnavailable, APIResponse{Success: false, Message: "Content store not available"})
+		return
+	}
+
+	// Limit upload size to 100MB
+	r.Body = http.MaxBytesReader(w, r.Body, 100*1024*1024)
+
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		respondJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: fmt.Sprintf("Failed to read body: %v", err)})
+		return
+	}
+
+	cid, err := n.ContentStore.Put(data)
+	if err != nil {
+		respondJSON(w, http.StatusInternalServerError, APIResponse{Success: false, Message: fmt.Sprintf("Failed to store content: %v", err)})
+		return
+	}
+
+	respondJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "Content stored",
+		Data: map[string]interface{}{
+			"cid":  cid,
+			"size": len(data),
+		},
+	})
 }

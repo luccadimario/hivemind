@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	shell "github.com/ipfs/go-ipfs-api"
 )
 
 // ============================================================================
@@ -222,57 +225,107 @@ func (s *LocalContentStore) Stats() (*ContentStoreStats, error) {
 // This is the production backend for storing model weights and datasets.
 type IPFSContentStore struct {
 	apiURL string
+	sh     *shell.Shell
 	mu     sync.RWMutex
 }
 
 // NewIPFSContentStore creates an IPFS-backed content store.
 // apiURL is typically "localhost:5001" for the local IPFS daemon.
-func NewIPFSContentStore(apiURL string) *IPFSContentStore {
+// Returns an error if the IPFS daemon is not reachable.
+func NewIPFSContentStore(apiURL string) (*IPFSContentStore, error) {
+	sh := shell.NewShell(apiURL)
+
+	// Verify connectivity by fetching the node ID
+	_, err := sh.ID()
+	if err != nil {
+		return nil, fmt.Errorf("IPFS daemon not reachable at %s: %w", apiURL, err)
+	}
+
 	return &IPFSContentStore{
 		apiURL: apiURL,
-	}
+		sh:     sh,
+	}, nil
 }
 
-// For now, IPFS operations delegate to an HTTP client.
-// The actual IPFS HTTP API integration will use the go-ipfs-api package
-// once added as a dependency. These methods provide the interface
-// that the rest of the codebase programs against.
-
 func (s *IPFSContentStore) Put(data []byte) (string, error) {
-	// TODO: Implement via IPFS HTTP API
-	// sh := shell.NewShell(s.apiURL)
-	// cid, err := sh.Add(bytes.NewReader(data))
-	return "", fmt.Errorf("IPFS backend not yet connected - use local store for development")
+	cid, err := s.sh.Add(bytes.NewReader(data))
+	if err != nil {
+		return "", fmt.Errorf("IPFS add failed: %w", err)
+	}
+	return cid, nil
 }
 
 func (s *IPFSContentStore) Get(cid string) ([]byte, error) {
-	return nil, fmt.Errorf("IPFS backend not yet connected - use local store for development")
+	reader, err := s.sh.Cat(cid)
+	if err != nil {
+		return nil, fmt.Errorf("IPFS cat failed: %w", err)
+	}
+	defer reader.Close()
+
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, fmt.Errorf("IPFS read failed: %w", err)
+	}
+	return data, nil
 }
 
 func (s *IPFSContentStore) Pin(cid string) error {
-	return fmt.Errorf("IPFS backend not yet connected")
+	return s.sh.Pin(cid)
 }
 
 func (s *IPFSContentStore) Unpin(cid string) error {
-	return fmt.Errorf("IPFS backend not yet connected")
+	return s.sh.Unpin(cid)
 }
 
 func (s *IPFSContentStore) Has(cid string) (bool, error) {
-	return false, fmt.Errorf("IPFS backend not yet connected")
+	_, _, err := s.sh.BlockStat(cid)
+	if err != nil {
+		return false, nil // Not found or error — treat as absent
+	}
+	return true, nil
 }
 
 func (s *IPFSContentStore) PutFile(path string) (string, error) {
-	return "", fmt.Errorf("IPFS backend not yet connected")
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("failed to open file: %w", err)
+	}
+	defer f.Close()
+
+	cid, err := s.sh.Add(f)
+	if err != nil {
+		return "", fmt.Errorf("IPFS add file failed: %w", err)
+	}
+	return cid, nil
 }
 
 func (s *IPFSContentStore) GetFile(cid string, destPath string) error {
-	return fmt.Errorf("IPFS backend not yet connected")
+	data, err := s.Get(cid)
+	if err != nil {
+		return err
+	}
+
+	if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
+		return fmt.Errorf("failed to create destination directory: %w", err)
+	}
+
+	return os.WriteFile(destPath, data, 0644)
 }
 
 func (s *IPFSContentStore) Stats() (*ContentStoreStats, error) {
+	stat, err := s.sh.StatsBW(nil)
+	if err != nil {
+		return &ContentStoreStats{
+			Backend:   "ipfs",
+			Available: false,
+		}, nil
+	}
+
 	return &ContentStoreStats{
-		Backend:   "ipfs",
-		Available: false,
+		Backend:    "ipfs",
+		NumObjects: 0, // IPFS doesn't easily expose this without repo stat
+		TotalSize:  int64(stat.TotalIn + stat.TotalOut),
+		Available:  true,
 	}, nil
 }
 
@@ -284,13 +337,12 @@ func (s *IPFSContentStore) Stats() (*ContentStoreStats, error) {
 // Falls back to local store if IPFS is not available.
 func NewContentStore(dataDir string, ipfsURL string) (ContentStore, error) {
 	if ipfsURL != "" {
-		ipfs := NewIPFSContentStore(ipfsURL)
-		stats, err := ipfs.Stats()
-		if err == nil && stats.Available {
+		ipfs, err := NewIPFSContentStore(ipfsURL)
+		if err == nil {
 			fmt.Printf("Connected to IPFS daemon at %s\n", ipfsURL)
 			return ipfs, nil
 		}
-		fmt.Printf("IPFS daemon not available at %s, falling back to local store\n", ipfsURL)
+		fmt.Printf("IPFS daemon not available at %s (%v), falling back to local store\n", ipfsURL, err)
 	}
 
 	store, err := NewLocalContentStore(dataDir)

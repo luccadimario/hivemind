@@ -189,6 +189,29 @@ func (n *Node) AddBlock(block *Block, peerAddr string) error {
 
 	fmt.Printf("Block #%d added to chain (from peer)\n", block.Index)
 
+	// Process PoUW training if this is a PoUW block
+	if block.TrainingProof != nil && block.TrainingProof.IsPoUWBlock() {
+		if n.TrainingManager != nil {
+			if err := n.TrainingManager.ProcessPoUWBlock(block); err != nil {
+				fmt.Printf("Error processing PoUW block #%d: %v\n", block.Index, err)
+			}
+		}
+		// Broadcast updated model state to peers
+		if n.PeerManager != nil && n.TrainingManager != nil {
+			status := n.TrainingManager.GetTrainingStatus()
+			if status.HasActiveTask {
+				n.PeerManager.BroadcastModelState(&ModelStateMsg{
+					ModelID:     status.ActiveTask.Model.ID,
+					WeightsCID:  status.LatestWeightsCID,
+					Epoch:       status.ActiveTask.CurrentEpoch,
+					BatchIndex:  status.ActiveTask.CurrentBatch,
+					LossScore:   status.LatestLoss,
+					BlockHeight: block.Index,
+				})
+			}
+		}
+	}
+
 	// Restart mining if auto-mining is enabled and there are pending transactions
 	if n.autoMineEnabled && n.Blockchain.GetPendingCount() > 0 {
 		go n.startMiningRound()

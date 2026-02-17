@@ -221,6 +221,9 @@ type Config struct {
 	// Mining
 	MinerAddress string `json:"miner_address"`
 	AutoMine     bool   `json:"auto_mine"`
+
+	// IPFS
+	IPFSUrl string `json:"ipfs_url,omitempty"`
 }
 
 // DefaultConfig returns a fully populated default configuration
@@ -337,6 +340,9 @@ func (c *Config) ApplyEnvOverrides() {
 	}
 	if os.Getenv("HIVEMIND_AUTO_MINE") == "true" {
 		c.AutoMine = true
+	}
+	if ipfsURL := os.Getenv("HIVEMIND_IPFS_URL"); ipfsURL != "" {
+		c.IPFSUrl = ipfsURL
 	}
 }
 

@@ -200,19 +200,19 @@ pub fn training_step(
     // Backward pass - compute gradients
     loss.backward();
 
-    // Extract gradients as byte tensors
+    // Extract gradients as byte tensors (actual float values, not just shapes)
     let mut gradients = Vec::new();
     for (_name, tensor) in model.vs.variables() {
-        if let Some(grad) = tensor.grad().to_kind(Kind::Float).data() {
-            // Serialize gradient tensor to bytes
+        let grad = tensor.grad();
+        if grad.numel() > 0 {
+            let grad = grad.to_kind(Kind::Float).flatten(0, -1);
             let numel = grad.numel();
-            let mut grad_bytes = vec![0u8; numel * 4]; // f32 = 4 bytes
-            grad.copy_data::<f32>(&mut vec![0f32; numel], numel);
-            // For now, just hash the gradient shape + a few values
-            let size_bytes: Vec<u8> = grad.size().iter()
-                .flat_map(|s| s.to_le_bytes().to_vec())
+            let mut float_data = vec![0f32; numel as usize];
+            grad.copy_data(&mut float_data, numel as usize);
+            let bytes: Vec<u8> = float_data.iter()
+                .flat_map(|v| v.to_le_bytes())
                 .collect();
-            gradients.push(size_bytes);
+            gradients.push(bytes);
         }
     }
 

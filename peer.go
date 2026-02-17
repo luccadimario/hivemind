@@ -429,6 +429,14 @@ type PeerManager struct {
 	// Census manager (protocol v2)
 	census *CensusManager
 
+	// PoUW state (protocol v3)
+	gradientProofCache map[string]map[int]*GradientProofMsg // blockHash -> leafIdx -> proof
+	gradientCacheMutex sync.RWMutex
+	latestModelState   *ModelStateMsg
+	modelStateMutex    sync.RWMutex
+	seenPoUWMessages   map[string]bool // dedup key -> seen
+	seenPoUWMutex      sync.RWMutex
+
 	// Seed nodes for fallback reconnection
 	seedNodes []string
 
@@ -452,14 +460,16 @@ func NewPeerManager(node *Node, config *PeerConfig) *PeerManager {
 	}
 
 	return &PeerManager{
-		config:   config,
-		services: SFNodeNetwork,
-		nonce:    cryptoRandUint64(),
-		peers:    make(map[string]*Peer),
-		addrBook: make(map[string]*AddrBookEntry),
-		banned:   make(map[string]time.Time),
-		node:     node,
-		stopCh:   make(chan struct{}),
+		config:             config,
+		services:           SFNodeNetwork,
+		nonce:              cryptoRandUint64(),
+		peers:              make(map[string]*Peer),
+		addrBook:           make(map[string]*AddrBookEntry),
+		banned:             make(map[string]time.Time),
+		node:               node,
+		stopCh:             make(chan struct{}),
+		gradientProofCache: make(map[string]map[int]*GradientProofMsg),
+		seenPoUWMessages:   make(map[string]bool),
 	}
 }
 
@@ -896,6 +906,71 @@ func (pm *PeerManager) handleMessage(peer *Peer, msg *P2PMessage) {
 
 	case MsgTypeGetNodeAnnounce:
 		pm.handleGetNodeAnnounce(peer)
+
+	// Protocol v3: PoUW messages
+	case MsgTypeTrainingTask:
+		var tt TrainingTaskMsg
+		if err := msg.Decode(&tt); err == nil {
+			pm.handleTrainingTask(peer, &tt)
+		} else {
+			fmt.Printf("Error decoding trainingtask from %s: %v\n", peer.Addr, err)
+		}
+
+	case MsgTypeGetTrainingTask:
+		var gtt GetTrainingTaskMsg
+		if err := msg.Decode(&gtt); err == nil {
+			pm.handleGetTrainingTask(peer, &gtt)
+		} else {
+			fmt.Printf("Error decoding gettrainingtask from %s: %v\n", peer.Addr, err)
+		}
+
+	case MsgTypeGradientProof:
+		var gp GradientProofMsg
+		if err := msg.Decode(&gp); err == nil {
+			pm.handleGradientProof(peer, &gp)
+		} else {
+			fmt.Printf("Error decoding gradientproof from %s: %v\n", peer.Addr, err)
+		}
+
+	case MsgTypeGetGradientProof:
+		var ggp GetGradientProofMsg
+		if err := msg.Decode(&ggp); err == nil {
+			pm.handleGetGradientProof(peer, &ggp)
+		} else {
+			fmt.Printf("Error decoding getgradientproof from %s: %v\n", peer.Addr, err)
+		}
+
+	case MsgTypeModelState:
+		var ms ModelStateMsg
+		if err := msg.Decode(&ms); err == nil {
+			pm.handleModelState(peer, &ms)
+		} else {
+			fmt.Printf("Error decoding modelstate from %s: %v\n", peer.Addr, err)
+		}
+
+	case MsgTypeGetModelState:
+		var gms GetModelStateMsg
+		if err := msg.Decode(&gms); err == nil {
+			pm.handleGetModelState(peer, &gms)
+		} else {
+			fmt.Printf("Error decoding getmodelstate from %s: %v\n", peer.Addr, err)
+		}
+
+	case MsgTypeSpotCheckRequest:
+		var scr SpotCheckRequestMsg
+		if err := msg.Decode(&scr); err == nil {
+			pm.handleSpotCheckRequest(peer, &scr)
+		} else {
+			fmt.Printf("Error decoding spotcheckreq from %s: %v\n", peer.Addr, err)
+		}
+
+	case MsgTypeSpotCheckResult:
+		var scres SpotCheckResultMsg
+		if err := msg.Decode(&scres); err == nil {
+			pm.handleSpotCheckResult(peer, &scres)
+		} else {
+			fmt.Printf("Error decoding spotcheckresult from %s: %v\n", peer.Addr, err)
+		}
 
 	default:
 		fmt.Printf("Unknown message type %s from %s\n", msg.Type, peer.Addr)
@@ -1521,6 +1596,279 @@ func (pm *PeerManager) handleGetNodeAnnounce(peer *Peer) {
 	announcements := pm.census.GetAllAnnouncements()
 	for _, ann := range announcements {
 		peer.SendMessage(MsgTypeNodeAnnounce, ann)
+	}
+}
+
+// ============================================================================
+// PROTOCOL V3: PoUW MESSAGE HANDLERS
+// ============================================================================
+
+// handleTrainingTask processes a training task broadcast from a peer.
+// Deduplicates by task ID and gossips to 3 random PoUW peers.
+func (pm *PeerManager) handleTrainingTask(peer *Peer, msg *TrainingTaskMsg) {
+	if msg.Task == nil {
+		return
+	}
+
+	dedupKey := "task:" + msg.Task.ID
+	pm.seenPoUWMutex.Lock()
+	if pm.seenPoUWMessages[dedupKey] {
+		pm.seenPoUWMutex.Unlock()
+		return
+	}
+	pm.seenPoUWMessages[dedupKey] = true
+	pm.seenPoUWMutex.Unlock()
+
+	fmt.Printf("Received training task %s from %s\n", msg.Task.ID, peer.Addr)
+
+	// If our node has no active task, adopt this one
+	if pm.node != nil && pm.node.TrainingManager != nil {
+		if pm.node.TrainingManager.GetActiveTask() == nil {
+			pm.node.TrainingManager.mu.Lock()
+			pm.node.TrainingManager.activeTask = msg.Task
+			pm.node.TrainingManager.mu.Unlock()
+			fmt.Printf("Adopted training task %s from peer\n", msg.Task.ID)
+		}
+	}
+
+	// Gossip to 3 random PoUW peers
+	pm.gossipToPoUWPeers(MsgTypeTrainingTask, msg, peer.Addr, 3)
+}
+
+// handleGetTrainingTask responds with the current active training task.
+func (pm *PeerManager) handleGetTrainingTask(peer *Peer, msg *GetTrainingTaskMsg) {
+	if pm.node == nil || pm.node.TrainingManager == nil {
+		return
+	}
+
+	task := pm.node.TrainingManager.GetActiveTask()
+	if task == nil {
+		return
+	}
+
+	peer.SendMessage(MsgTypeTrainingTask, &TrainingTaskMsg{Task: task})
+}
+
+// handleGradientProof stores a gradient proof in the local cache.
+func (pm *PeerManager) handleGradientProof(peer *Peer, msg *GradientProofMsg) {
+	if msg.Proof == nil || msg.BlockHash == "" {
+		return
+	}
+
+	pm.gradientCacheMutex.Lock()
+	defer pm.gradientCacheMutex.Unlock()
+
+	// Cap cache at 100 blocks — evict oldest if needed
+	if len(pm.gradientProofCache) >= 100 {
+		// Evict one arbitrary entry
+		for k := range pm.gradientProofCache {
+			delete(pm.gradientProofCache, k)
+			break
+		}
+	}
+
+	if pm.gradientProofCache[msg.BlockHash] == nil {
+		pm.gradientProofCache[msg.BlockHash] = make(map[int]*GradientProofMsg)
+	}
+	pm.gradientProofCache[msg.BlockHash][msg.Proof.LeafIndex] = msg
+}
+
+// handleGetGradientProof looks up a cached gradient proof and returns it.
+func (pm *PeerManager) handleGetGradientProof(peer *Peer, msg *GetGradientProofMsg) {
+	pm.gradientCacheMutex.RLock()
+	defer pm.gradientCacheMutex.RUnlock()
+
+	blockProofs, ok := pm.gradientProofCache[msg.BlockHash]
+	if !ok {
+		peer.SendMessage(MsgTypeReject, NewRejectMsg(
+			MsgTypeGetGradientProof, RejectInvalid, "no gradient proofs for block", msg.BlockHash,
+		))
+		return
+	}
+
+	proof, ok := blockProofs[msg.LeafIndex]
+	if !ok {
+		peer.SendMessage(MsgTypeReject, NewRejectMsg(
+			MsgTypeGetGradientProof, RejectInvalid, "gradient proof not found for leaf index", msg.BlockHash,
+		))
+		return
+	}
+
+	peer.SendMessage(MsgTypeGradientProof, proof)
+}
+
+// handleModelState processes a model state broadcast from a peer.
+// Deduplicates by modelID:weightsCID and updates local state if newer.
+func (pm *PeerManager) handleModelState(peer *Peer, msg *ModelStateMsg) {
+	dedupKey := fmt.Sprintf("model:%s:%s", msg.ModelID, msg.WeightsCID)
+	pm.seenPoUWMutex.Lock()
+	if pm.seenPoUWMessages[dedupKey] {
+		pm.seenPoUWMutex.Unlock()
+		return
+	}
+	pm.seenPoUWMessages[dedupKey] = true
+	pm.seenPoUWMutex.Unlock()
+
+	pm.modelStateMutex.Lock()
+	if pm.latestModelState == nil || msg.BlockHeight > pm.latestModelState.BlockHeight {
+		pm.latestModelState = msg
+	}
+	pm.modelStateMutex.Unlock()
+
+	fmt.Printf("Received model state update: model=%s, height=%d, loss=%.6f from %s\n",
+		msg.ModelID, msg.BlockHeight, msg.LossScore, peer.Addr)
+
+	// Gossip to 3 random PoUW peers
+	pm.gossipToPoUWPeers(MsgTypeModelState, msg, peer.Addr, 3)
+}
+
+// handleGetModelState responds with the current model state.
+func (pm *PeerManager) handleGetModelState(peer *Peer, msg *GetModelStateMsg) {
+	// Try to build from TrainingManager state first
+	if pm.node != nil && pm.node.TrainingManager != nil {
+		status := pm.node.TrainingManager.GetTrainingStatus()
+		if status.HasActiveTask {
+			peer.SendMessage(MsgTypeModelState, &ModelStateMsg{
+				ModelID:     status.ActiveTask.Model.ID,
+				WeightsCID:  status.LatestWeightsCID,
+				Epoch:       status.ActiveTask.CurrentEpoch,
+				BatchIndex:  status.ActiveTask.CurrentBatch,
+				LossScore:   status.LatestLoss,
+				BlockHeight: status.TotalBlocks,
+			})
+			return
+		}
+	}
+
+	// Fall back to cached state from peers
+	pm.modelStateMutex.RLock()
+	defer pm.modelStateMutex.RUnlock()
+	if pm.latestModelState != nil {
+		peer.SendMessage(MsgTypeModelState, pm.latestModelState)
+	}
+}
+
+// handleSpotCheckRequest processes a spot-check request from a validator.
+// Launches a goroutine to verify the gradient proof asynchronously.
+func (pm *PeerManager) handleSpotCheckRequest(peer *Peer, msg *SpotCheckRequestMsg) {
+	if msg.BlockHash == "" || len(msg.Indices) == 0 {
+		return
+	}
+
+	// Cap indices to prevent abuse
+	if len(msg.Indices) > 10 {
+		return
+	}
+
+	go func() {
+		// Look up the gradient proofs from cache
+		pm.gradientCacheMutex.RLock()
+		blockProofs, ok := pm.gradientProofCache[msg.BlockHash]
+		pm.gradientCacheMutex.RUnlock()
+
+		passed := true
+		checked := 0
+		failed := 0
+
+		if ok {
+			for _, idx := range msg.Indices {
+				proof, exists := blockProofs[idx]
+				if !exists {
+					continue
+				}
+				checked++
+				if proof.Proof != nil && !VerifyMerkleProof(proof.Proof) {
+					failed++
+					passed = false
+				}
+			}
+		}
+
+		result := &SpotCheckResultMsg{
+			BlockHash:     msg.BlockHash,
+			ValidatorAddr: msg.ValidatorAddr,
+			Result: &SpotCheckResult{
+				Passed:         passed,
+				SamplesChecked: checked,
+				SamplesFailed:  failed,
+			},
+		}
+		peer.SendMessage(MsgTypeSpotCheckResult, result)
+	}()
+}
+
+// handleSpotCheckResult logs and stores the result of a spot check.
+func (pm *PeerManager) handleSpotCheckResult(peer *Peer, msg *SpotCheckResultMsg) {
+	if msg.Result == nil {
+		return
+	}
+
+	status := "PASS"
+	if !msg.Result.Passed {
+		status = "FAIL"
+	}
+	fmt.Printf("Spot check result for block %s from %s: %s (checked=%d, failed=%d)\n",
+		msg.BlockHash, peer.Addr, status, msg.Result.SamplesChecked, msg.Result.SamplesFailed)
+}
+
+// gossipToPoUWPeers sends a message to up to n random PoUW-capable peers.
+func (pm *PeerManager) gossipToPoUWPeers(msgType MsgType, payload interface{}, exceptAddr string, n int) {
+	peers := pm.GetActivePeers()
+	count := 0
+	for _, p := range peers {
+		if p.Addr == exceptAddr {
+			continue
+		}
+		// Prefer peers with PoUW service flag, but send to any if few PoUW peers
+		if p.Services&SFNodePoUW == 0 && count < n {
+			continue
+		}
+		p.SendMessage(msgType, payload)
+		count++
+		if count >= n {
+			return
+		}
+	}
+	// If we didn't reach n PoUW peers, fill from remaining active peers
+	if count < n {
+		for _, p := range peers {
+			if p.Addr == exceptAddr {
+				continue
+			}
+			if p.Services&SFNodePoUW != 0 {
+				continue // Already sent
+			}
+			p.SendMessage(msgType, payload)
+			count++
+			if count >= n {
+				return
+			}
+		}
+	}
+}
+
+// BroadcastTrainingTask sends a training task to all PoUW peers.
+func (pm *PeerManager) BroadcastTrainingTask(task *TrainingTask) {
+	if task == nil {
+		return
+	}
+	msg := &TrainingTaskMsg{Task: task}
+	for _, peer := range pm.GetActivePeers() {
+		if peer.Services&SFNodePoUW != 0 {
+			peer.SendMessage(MsgTypeTrainingTask, msg)
+		}
+	}
+}
+
+// BroadcastModelState sends a model state update to all PoUW peers.
+func (pm *PeerManager) BroadcastModelState(state *ModelStateMsg) {
+	if state == nil {
+		return
+	}
+	for _, peer := range pm.GetActivePeers() {
+		if peer.Services&SFNodePoUW != 0 {
+			peer.SendMessage(MsgTypeModelState, state)
+		}
 	}
 }
 
