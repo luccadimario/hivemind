@@ -1,0 +1,45 @@
+[package]
+name = "hivemind-miner"
+version = "0.1.0"
+edition = "2021"
+authors = ["Hivemind Contributors"]
+description = "Proof of Useful Work miner for the Hivemind blockchain - trains neural networks to mine blocks"
+license = "MIT"
+
+[dependencies]
+# Deep Learning Backend - Rust bindings for C++ LibTorch
+# Provides CUDA-accelerated tensor operations for neural network training
+tch = "0.17"
+
+# Cryptographic hashing for gradient commitment
+sha2 = "0.10"
+
+# Serialization for tensor data and API communication
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# HTTP client for communicating with the Go node API
+reqwest = { version = "0.12", features = ["json", "blocking"] }
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# CLI argument parsing
+clap = { version = "4", features = ["derive"] }
+
+# Hex encoding for hashes
+hex = "0.4"
+
+# Logging
+log = "0.4"
+env_logger = "0.11"
+
+# Random number generation (for nonce/dropout seeds)
+rand = "0.8"
+
+[features]
+cuda = []  # Enable CUDA GPU acceleration
+
+[[bin]]
+name = "hivemind-miner"
+path = "src/main.rs"

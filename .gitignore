@@ -1,0 +1,60 @@
+# Binaries (root level only)
+/hivemind-node
+/hivemind-miner
+/hivemind-wallet
+/hivemind-cli
+/dilithium-*
+/rebellion*
+/myblockchain
+
+# Legacy cmd directories (old Dilithiumcoin apps)
+cmd/dilithium-*
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Build output
+dist/
+build/
+*.o
+*.a
+
+# Rust target
+**/target/
+
+# Node modules
+**/node_modules/
+
+# Archives
+*.zip
+*.tar.gz
+*.tar.bz2
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Environment / secrets
+.env
+*.pem
+*.key
+
+# Data directories
+*.dat
+training_state.json
+
+# Images (unless intentional)
+*.png
+*.jpg
+*.jpeg
+
+# PDF plans (keep in docs if needed, not in repo root)
+*.pdf
