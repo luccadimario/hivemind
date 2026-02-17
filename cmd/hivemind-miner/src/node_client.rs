@@ -199,7 +199,7 @@ impl NodeClient {
         &self,
         submission: &BlockSubmission,
     ) -> Result<(), Box<dyn Error>> {
-        let url = format!("{}/block/submit", self.base_url);
+        let url = format!("{}/block/submit-pouw", self.base_url);
         let resp: ApiResponse<serde_json::Value> = self.client
             .post(&url)
             .json(submission)

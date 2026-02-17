@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"net"
@@ -77,6 +78,45 @@ func main() {
 	// Initialize training manager
 	trainingManager := NewTrainingManager(config.DataDir, contentStore)
 	node.TrainingManager = trainingManager
+
+	// Create genesis training task if none exists (e.g. fresh start)
+	if trainingManager.GetActiveTask() == nil {
+		model := DefaultHivemindModel()
+
+		// Generate deterministic initial weights descriptor and upload to content store
+		weightsDesc, _ := json.Marshal(map[string]interface{}{
+			"seed":  42,
+			"type":  "random_normal",
+			"model": "hivemind-gpt-small-v1",
+		})
+		weightsCID, err := contentStore.Put(weightsDesc)
+		if err != nil {
+			fmt.Printf("WARNING: Failed to store initial weights: %v\n", err)
+		} else {
+			model.InitialWeightsCID = weightsCID
+		}
+
+		// Upload model config matching the Rust miner's ModelConfig struct
+		modelConfig, _ := json.Marshal(map[string]interface{}{
+			"model_type":  "transformer",
+			"hidden_size": 768,
+			"num_layers":  12,
+			"num_heads":   12,
+			"vocab_size":  50257,
+			"max_seq_len": 1024,
+			"dropout":     0.1,
+		})
+		configCID, err := contentStore.Put(modelConfig)
+		if err != nil {
+			fmt.Printf("WARNING: Failed to store model config: %v\n", err)
+		} else {
+			model.ConfigCID = configCID
+		}
+
+		task := trainingManager.CreateTask(model, "hivemind-synthetic-v1", 1000, 10, DefaultTrainingHyperparams())
+		fmt.Printf("Genesis training task created: %s (model: %s, weights: %s)\n",
+			task.ID, model.ID, model.InitialWeightsCID)
+	}
 
 	// Log PoUW status
 	currentHeight := node.Blockchain.GetBlockCount()

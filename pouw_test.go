@@ -9,12 +9,11 @@ import (
 // ============================================================================
 
 func TestProofTypeForHeight(t *testing.T) {
-	// Before fork height: should be PoW
-	if GetProofTypeForHeight(0) != ProofTypePoW {
-		t.Error("Height 0 should be PoW")
+	// With PoUWForkHeight=0, all heights should be PoUW
+	if GetProofTypeForHeight(0) != ProofTypePoUW {
+		t.Error("Height 0 should be PoUW (fork height is 0)")
 	}
 
-	// At and after fork height: should be PoUW
 	if GetProofTypeForHeight(PoUWForkHeight) != ProofTypePoUW {
 		t.Errorf("Height %d should be PoUW", PoUWForkHeight)
 	}
@@ -25,8 +24,9 @@ func TestProofTypeForHeight(t *testing.T) {
 }
 
 func TestIsPoUWActive(t *testing.T) {
-	if IsPoUWActive(0) {
-		t.Error("PoUW should not be active at genesis")
+	// With PoUWForkHeight=0, PoUW is active from genesis
+	if !IsPoUWActive(0) {
+		t.Error("PoUW should be active at genesis (fork height is 0)")
 	}
 
 	if !IsPoUWActive(PoUWForkHeight) {

@@ -92,6 +92,7 @@ func (n *Node) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/chain", rateLimitMiddleware(readLimiter, n.handleGetChain))
 	mux.HandleFunc("/block", rateLimitMiddleware(readLimiter, n.handleGetBlock))
 	mux.HandleFunc("/block/submit", rateLimitMiddleware(writeLimiter, n.handleBlockSubmit))
+	mux.HandleFunc("/block/submit-pouw", rateLimitMiddleware(writeLimiter, n.handlePoUWBlockSubmit))
 	mux.HandleFunc("/chain/validate", rateLimitMiddleware(readLimiter, n.handleChainValidate))
 	mux.HandleFunc("/mine", rateLimitMiddleware(mineLimiter, n.handleMine))
 
@@ -523,6 +524,208 @@ func (n *Node) handleBlockSubmit(w http.ResponseWriter, r *http.Request) {
 			"index":        block.Index,
 			"hash":         block.Hash,
 			"transactions": len(block.Transactions),
+		},
+	})
+}
+
+// PoUWBlockSubmission is the JSON body the Rust miner POSTs with training proof fields.
+// The Go node constructs the full Block server-side.
+type PoUWBlockSubmission struct {
+	MinerAddress       string  `json:"miner_address"`
+	Nonce              int64   `json:"nonce"`
+	ModelID            string  `json:"model_id"`
+	BatchCID           string  `json:"batch_cid"`
+	GradientRoot       string  `json:"gradient_root"`
+	LossScore          float64 `json:"loss_score"`
+	PreviousLoss       float64 `json:"previous_loss"`
+	WeightsCID         string  `json:"weights_cid"`
+	PreviousWeightsCID string  `json:"previous_weights_cid"`
+	Epoch              int64   `json:"epoch"`
+	BatchIndex         int64   `json:"batch_index"`
+	GradientCount      int     `json:"gradient_count"`
+	LogitsHash         string  `json:"logits_hash"`
+	TrainingSteps      uint64  `json:"training_steps"`
+}
+
+// handlePoUWBlockSubmit accepts a PoUW training proof submission from the Rust miner,
+// constructs the full block server-side, validates it, and appends it to the chain.
+func (n *Node) handlePoUWBlockSubmit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondError(w, http.StatusMethodNotAllowed, "Only POST allowed")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 1*1024*1024)
+
+	var sub PoUWBlockSubmission
+	if err := json.NewDecoder(r.Body).Decode(&sub); err != nil {
+		respondError(w, http.StatusBadRequest, "Invalid submission data")
+		return
+	}
+
+	// Validate required fields
+	if sub.MinerAddress == "" {
+		respondError(w, http.StatusBadRequest, "Missing miner_address")
+		return
+	}
+	if sub.GradientRoot == "" {
+		respondError(w, http.StatusBadRequest, "Missing gradient_root")
+		return
+	}
+	if sub.WeightsCID == "" {
+		respondError(w, http.StatusBadRequest, "Missing weights_cid")
+		return
+	}
+	if sub.ModelID == "" {
+		respondError(w, http.StatusBadRequest, "Missing model_id")
+		return
+	}
+	if sub.GradientCount <= 0 {
+		respondError(w, http.StatusBadRequest, "Invalid gradient_count")
+		return
+	}
+
+	n.Blockchain.mutex.Lock()
+
+	lastBlock := n.Blockchain.Blocks[len(n.Blockchain.Blocks)-1]
+	nextHeight := lastBlock.Index + 1
+
+	// Verify PoUW is active at this height
+	if !IsPoUWActive(nextHeight) {
+		n.Blockchain.mutex.Unlock()
+		respondError(w, http.StatusBadRequest, fmt.Sprintf(
+			"PoUW not active at height %d (activates at %d)", nextHeight, PoUWForkHeight))
+		return
+	}
+
+	// Create coinbase transaction (block reward + fees)
+	blockReward := GetBlockReward(nextHeight)
+	var totalFees int64
+	for _, tx := range n.Blockchain.PendingTransactions {
+		totalFees += tx.Fee
+	}
+
+	rewardTx := &Transaction{
+		From:      "SYSTEM",
+		To:        sub.MinerAddress,
+		Amount:    blockReward + totalFees,
+		Timestamp: time.Now().Unix(),
+		Signature: fmt.Sprintf("coinbase-%d-%d", nextHeight, time.Now().UnixNano()),
+	}
+
+	txToMine := []*Transaction{rewardTx}
+	txToMine = append(txToMine, n.Blockchain.PendingTransactions...)
+
+	// Build training proof from submission
+	proof := &TrainingProof{
+		ProofType:          ProofTypePoUW,
+		ModelID:            sub.ModelID,
+		BatchCID:           sub.BatchCID,
+		GradientRoot:       sub.GradientRoot,
+		LossScore:          sub.LossScore,
+		PreviousLoss:       sub.PreviousLoss,
+		WeightsCID:         sub.WeightsCID,
+		PreviousWeightsCID: sub.PreviousWeightsCID,
+		Epoch:              sub.Epoch,
+		BatchIndex:         sub.BatchIndex,
+		GradientCount:      sub.GradientCount,
+		LogitsHash:         sub.LogitsHash,
+		TrainingConfig:     DefaultTrainingHyperparams(),
+	}
+
+	// Validate training proof structure
+	if err := proof.ValidatePoUWFields(); err != nil {
+		n.Blockchain.mutex.Unlock()
+		respondError(w, http.StatusBadRequest, fmt.Sprintf("Invalid training proof: %v", err))
+		return
+	}
+
+	// Get difficulty for this block
+	diffBits := n.Blockchain.GetCurrentDifficultyBitsLocked()
+	diffHex := difficultyBitsToHexDigits(diffBits)
+
+	// Build the block
+	block := &Block{
+		Index:          nextHeight,
+		Timestamp:      time.Now().Unix(),
+		Transactions:   txToMine,
+		PreviousHash:   lastBlock.Hash,
+		Nonce:          sub.Nonce,
+		Difficulty:     diffHex,
+		DifficultyBits: diffBits,
+		TrainingProof:  proof,
+	}
+
+	block.Hash = block.CalculateHash()
+
+	// Verify gradient commitment meets minimum difficulty (anti-spam)
+	pouwConfig := DefaultPoUWDifficultyConfig()
+	commitHash := ComputeGradientCommitment(lastBlock.Hash, sub.GradientRoot, sub.Nonce)
+	if !meetsDifficultyBits(commitHash, pouwConfig.MinHashDifficultyBits) {
+		n.Blockchain.mutex.Unlock()
+		respondError(w, http.StatusBadRequest, fmt.Sprintf(
+			"Gradient commitment does not meet %d-bit difficulty", pouwConfig.MinHashDifficultyBits))
+		return
+	}
+
+	// Verify block hash meets minimum difficulty
+	if !meetsDifficultyBits(block.Hash, pouwConfig.MinHashDifficultyBits) {
+		n.Blockchain.mutex.Unlock()
+		respondError(w, http.StatusBadRequest, fmt.Sprintf(
+			"Block hash does not meet %d-bit minimum difficulty", pouwConfig.MinHashDifficultyBits))
+		return
+	}
+
+	// Validate loss progression if we have a previous loss
+	if sub.PreviousLoss > 0 {
+		if err := ValidateLossProgression(sub.PreviousLoss, sub.LossScore); err != nil {
+			n.Blockchain.mutex.Unlock()
+			respondError(w, http.StatusBadRequest, fmt.Sprintf("Loss validation failed: %v", err))
+			return
+		}
+	}
+
+	// Validate block transactions
+	if err := n.Blockchain.ValidateBlockTransactions(block, n.Blockchain.Blocks); err != nil {
+		n.Blockchain.mutex.Unlock()
+		respondError(w, http.StatusBadRequest, fmt.Sprintf("Invalid transactions: %v", err))
+		return
+	}
+
+	// Append block to chain
+	if err := n.Blockchain.AppendBlock(block); err != nil {
+		n.Blockchain.mutex.Unlock()
+		respondError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to persist block: %v", err))
+		return
+	}
+	n.Blockchain.mutex.Unlock()
+
+	// Process PoUW block in training manager
+	if n.TrainingManager != nil {
+		if err := n.TrainingManager.ProcessPoUWBlock(block); err != nil {
+			fmt.Printf("WARNING: Failed to process PoUW block in training manager: %v\n", err)
+		}
+	}
+
+	// Broadcast block to peers
+	if n.PeerManager != nil {
+		n.PeerManager.BroadcastBlock(block)
+	} else {
+		n.broadcastBlock(block)
+	}
+
+	fmt.Printf("PoUW Block #%d submitted by %s (loss: %.6f, model: %s)\n",
+		block.Index, sub.MinerAddress, sub.LossScore, sub.ModelID)
+
+	respondJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "PoUW block accepted",
+		Data: map[string]interface{}{
+			"index":        block.Index,
+			"hash":         block.Hash,
+			"transactions": len(block.Transactions),
+			"loss_score":   sub.LossScore,
+			"weights_cid":  sub.WeightsCID,
 		},
 	})
 }

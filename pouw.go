@@ -30,7 +30,7 @@ const (
 	// Set high enough for the chain to bootstrap with PoW miners initially.
 	// Once the network has sufficient GPU miners running the Rust miner,
 	// a governance vote can trigger the transition.
-	PoUWForkHeight = 100
+	PoUWForkHeight = 0
 
 	// ProofTypePoW indicates a legacy SHA-256 proof-of-work block
 	ProofTypePoW = "pow"
