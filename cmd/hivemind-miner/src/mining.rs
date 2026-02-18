@@ -12,10 +12,11 @@
 //! 6. Submits the block with training proof
 
 use crate::node_client::{NodeClient, TrainingAssignment, BlockSubmission};
-use crate::model::{self, ModelConfig, TrainableModel, TrainingStepResult};
+use crate::model::{self, ModelConfig};
 use crate::gradient::{self, GradientMerkleTree};
+use crate::dataset;
 
-use tch::{Device, Tensor, Kind};
+use tch::Device;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::error::Error;
@@ -104,46 +105,36 @@ pub fn mine_block(
 
     // 2. Generate or fetch training batch
     let batch_size = assignment.hyperparams.batch_size as i64;
-    let (input_batch, target_batch) = if !assignment.batch_cid.is_empty() {
+    let (seq_len, vocab_size) = if let Some(ref cfg) = model_config {
+        (cfg.max_seq_len, cfg.vocab_size)
+    } else {
+        (784, 10)
+    };
+
+    let batch = if !assignment.batch_cid.is_empty() {
         match client.get_batch(&assignment.batch_cid) {
-            Ok(_batch_data) => {
-                // TODO: deserialize batch data into tensors once batch format is defined.
-                // For now, fall back to synthetic data.
-                warn!("Batch data fetch succeeded but format parsing not yet implemented, using synthetic data");
-                let (input_dim, num_classes) = if model_config.is_some() {
-                    (model_config.as_ref().unwrap().max_seq_len, model_config.as_ref().unwrap().vocab_size)
-                } else {
-                    (784, 10)
-                };
-                (
-                    Tensor::randn(&[batch_size, input_dim], (Kind::Float, device)),
-                    Tensor::randint(num_classes, &[batch_size], (Kind::Int64, device)),
-                )
+            Ok(batch_data) => {
+                match dataset::deserialize_batch(&batch_data, batch_size, seq_len, device) {
+                    Ok(b) => {
+                        info!("Loaded real training batch from CID {}", assignment.batch_cid);
+                        b
+                    }
+                    Err(e) => {
+                        warn!("Failed to deserialize batch ({}), using synthetic data", e);
+                        dataset::generate_synthetic_batch(batch_size, seq_len, vocab_size, device)
+                    }
+                }
             }
             Err(e) => {
                 warn!("Failed to fetch batch (using synthetic data): {}", e);
-                let (input_dim, num_classes) = if model_config.is_some() {
-                    (model_config.as_ref().unwrap().max_seq_len, model_config.as_ref().unwrap().vocab_size)
-                } else {
-                    (784, 10)
-                };
-                (
-                    Tensor::randn(&[batch_size, input_dim], (Kind::Float, device)),
-                    Tensor::randint(num_classes, &[batch_size], (Kind::Int64, device)),
-                )
+                dataset::generate_synthetic_batch(batch_size, seq_len, vocab_size, device)
             }
         }
     } else {
-        let (input_dim, num_classes) = if model_config.is_some() {
-            (model_config.as_ref().unwrap().max_seq_len, model_config.as_ref().unwrap().vocab_size)
-        } else {
-            (784, 10)
-        };
-        (
-            Tensor::randn(&[batch_size, input_dim], (Kind::Float, device)),
-            Tensor::randint(num_classes, &[batch_size], (Kind::Int64, device)),
-        )
+        dataset::generate_synthetic_batch(batch_size, seq_len, vocab_size, device)
     };
+    let input_batch = batch.input_ids;
+    let target_batch = batch.target_ids;
 
     // 3. Training + nonce search loop
     let mut nonce: i64 = 0;

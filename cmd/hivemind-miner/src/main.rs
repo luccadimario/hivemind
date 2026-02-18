@@ -17,6 +17,7 @@ mod model;
 mod node_client;
 mod gradient;
 mod mining;
+mod dataset;
 
 use clap::Parser;
 use log::{info, warn, error};

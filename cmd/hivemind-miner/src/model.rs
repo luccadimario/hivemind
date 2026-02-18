@@ -85,8 +85,20 @@ pub fn create_test_model(device: Device) -> Result<TrainableModel, Box<dyn Error
     })
 }
 
+/// A single transformer block (pre-norm GPT-2 style)
+struct TransformerBlock {
+    ln1: nn::LayerNorm,
+    ln2: nn::LayerNorm,
+    q: nn::Linear,
+    k: nn::Linear,
+    v: nn::Linear,
+    attn_out: nn::Linear,
+    ff1: nn::Linear,
+    ff2: nn::Linear,
+}
+
 /// Create a transformer model based on the provided configuration.
-/// This is the production model architecture for Hivemind mining.
+/// Full N-layer GPT-2 architecture with causal multi-head self-attention.
 pub fn create_transformer_model(
     config: &ModelConfig,
     device: Device,
@@ -95,8 +107,11 @@ pub fn create_transformer_model(
     let root = &vs.root();
 
     let hidden_size = config.hidden_size;
-    let _num_layers = config.num_layers;
+    let num_layers = config.num_layers;
+    let num_heads = config.num_heads;
+    let head_dim = hidden_size / num_heads;
     let vocab_size = config.vocab_size;
+    let max_seq_len = config.max_seq_len;
 
     // Token embedding
     let token_emb = nn::embedding(
@@ -109,28 +124,35 @@ pub fn create_transformer_model(
     // Position embedding
     let pos_emb = nn::embedding(
         root / "pos_emb",
-        config.max_seq_len,
+        max_seq_len,
         hidden_size,
         Default::default(),
     );
 
-    // Simplified transformer: single attention + FFN block for now
-    // Full multi-layer transformer will be added in next iteration
-    let query = nn::linear(root / "attn_q", hidden_size, hidden_size, Default::default());
-    let key = nn::linear(root / "attn_k", hidden_size, hidden_size, Default::default());
-    let value = nn::linear(root / "attn_v", hidden_size, hidden_size, Default::default());
-    let attn_out = nn::linear(root / "attn_out", hidden_size, hidden_size, Default::default());
+    // Build N transformer blocks
+    let mut blocks: Vec<TransformerBlock> = Vec::new();
+    for i in 0..num_layers {
+        let p = &vs.root() / format!("block_{}", i);
+        blocks.push(TransformerBlock {
+            ln1: nn::layer_norm(&p / "ln1", vec![hidden_size], Default::default()),
+            ln2: nn::layer_norm(&p / "ln2", vec![hidden_size], Default::default()),
+            q: nn::linear(&p / "q", hidden_size, hidden_size, Default::default()),
+            k: nn::linear(&p / "k", hidden_size, hidden_size, Default::default()),
+            v: nn::linear(&p / "v", hidden_size, hidden_size, Default::default()),
+            attn_out: nn::linear(&p / "attn_out", hidden_size, hidden_size, Default::default()),
+            ff1: nn::linear(&p / "ff1", hidden_size, hidden_size * 4, Default::default()),
+            ff2: nn::linear(&p / "ff2", hidden_size * 4, hidden_size, Default::default()),
+        });
+    }
 
-    let ff1 = nn::linear(root / "ff1", hidden_size, hidden_size * 4, Default::default());
-    let ff2 = nn::linear(root / "ff2", hidden_size * 4, hidden_size, Default::default());
+    // Final layer norm
+    let final_ln = nn::layer_norm(root / "final_ln", vec![hidden_size], Default::default());
 
-    let ln1 = nn::layer_norm(root / "ln1", vec![hidden_size], Default::default());
-    let ln2 = nn::layer_norm(root / "ln2", vec![hidden_size], Default::default());
-
-    // Output head
+    // LM head
     let lm_head = nn::linear(root / "lm_head", hidden_size, vocab_size, Default::default());
 
     let net = Box::new(move |input: &Tensor| -> Tensor {
+        let batch = input.size()[0];
         let seq_len = input.size()[1];
 
         // Embeddings
@@ -139,35 +161,55 @@ pub fn create_transformer_model(
         let pos = positions.apply(&pos_emb);
         let mut x = tok + pos;
 
-        // Self-attention (simplified single-head)
-        let residual = x.shallow_clone();
-        x = x.apply(&ln1);
-        let q = x.apply(&query);
-        let k = x.apply(&key);
-        let v = x.apply(&value);
+        // Causal mask: lower-triangular [seq_len, seq_len]
+        let mask = Tensor::ones(&[seq_len, seq_len], (Kind::Float, input.device()))
+            .tril(0)
+            .view([1, 1, seq_len, seq_len]);
 
-        let scale = (hidden_size as f64).sqrt();
-        let attn_weights = q.matmul(&k.transpose(-2, -1)) / scale;
-        let attn_weights = attn_weights.softmax(-1, Kind::Float);
-        let attn_output = attn_weights.matmul(&v);
-        x = residual + attn_output.apply(&attn_out);
+        // N transformer blocks
+        for block in &blocks {
+            // Pre-norm multi-head self-attention
+            let residual = x.shallow_clone();
+            let normed = x.apply(&block.ln1);
+            let q_proj = normed.apply(&block.q)
+                .view([batch, seq_len, num_heads, head_dim])
+                .permute([0, 2, 1, 3]); // [batch, heads, seq, head_dim]
+            let k_proj = normed.apply(&block.k)
+                .view([batch, seq_len, num_heads, head_dim])
+                .permute([0, 2, 1, 3]);
+            let v_proj = normed.apply(&block.v)
+                .view([batch, seq_len, num_heads, head_dim])
+                .permute([0, 2, 1, 3]);
 
-        // Feed-forward
-        let residual = x.shallow_clone();
-        x = x.apply(&ln2);
-        x = x.apply(&ff1).gelu("none").apply(&ff2);
-        x = residual + x;
+            let scale = (head_dim as f64).sqrt();
+            let attn_scores = q_proj.matmul(&k_proj.transpose(-2, -1)) / scale;
+            // Apply causal mask: set future positions to -1e9
+            let attn_scores = attn_scores.where_self(&mask.eq(1.0), &Tensor::from(-1e9f64));
+            let attn_weights = attn_scores.softmax(-1, Kind::Float);
+            let attn_output = attn_weights.matmul(&v_proj)
+                .permute([0, 2, 1, 3])  // [batch, seq, heads, head_dim]
+                .contiguous()
+                .view([batch, seq_len, hidden_size]);
+            x = residual + attn_output.apply(&block.attn_out);
 
-        // LM head
-        x.apply(&lm_head)
+            // Pre-norm feed-forward
+            let residual = x.shallow_clone();
+            let normed = x.apply(&block.ln2);
+            x = residual + normed.apply(&block.ff1).gelu("none").apply(&block.ff2);
+        }
+
+        // Final layer norm + LM head
+        x.apply(&final_ln).apply(&lm_head)
     });
 
     let param_count = vs.variables().iter().map(|(_, t)| t.numel() as i64).sum();
 
     log::info!(
-        "Created transformer model: {} parameters, hidden_size={}, vocab_size={}",
+        "Created transformer model: {} parameters ({} layers, hidden_size={}, num_heads={}, vocab_size={})",
         param_count,
+        num_layers,
         hidden_size,
+        num_heads,
         vocab_size
     );
 
@@ -238,7 +280,12 @@ pub fn training_step(
     });
 
     // Zero gradients for next step
-    model.vs.zero_grad();
+    for (_name, tensor) in model.vs.variables() {
+        let mut grad = tensor.grad();
+        if grad.defined() {
+            let _ = grad.zero_();
+        }
+    }
 
     Ok(TrainingStepResult {
         loss: loss_val,
@@ -247,14 +294,49 @@ pub fn training_step(
     })
 }
 
-/// Load model weights from a byte buffer (downloaded from IPFS/content store)
+/// Genesis weight descriptor — a JSON object with a seed for deterministic init.
+/// Used when genesis uploads a JSON descriptor instead of a real .pt checkpoint.
+#[derive(Debug, Deserialize)]
+struct WeightDescriptor {
+    seed: i64,
+}
+
+/// Load model weights from a byte buffer (downloaded from IPFS/content store).
+///
+/// Tries formats in order:
+/// 1. PyTorch checkpoint (.pt) — the normal case after first training round
+/// 2. JSON weight descriptor — genesis bootstrap, uses seed for deterministic init
 pub fn load_weights(model: &mut TrainableModel, data: &[u8]) -> Result<(), Box<dyn Error>> {
-    // Write to temp file and load via VarStore
+    // Try loading as PyTorch checkpoint first
     let tmp_path = std::env::temp_dir().join("hivemind_weights.pt");
     std::fs::write(&tmp_path, data)?;
-    model.vs.load(&tmp_path)?;
-    std::fs::remove_file(tmp_path).ok();
-    Ok(())
+    if model.vs.load(&tmp_path).is_ok() {
+        std::fs::remove_file(&tmp_path).ok();
+        log::info!("Loaded weights from PyTorch checkpoint");
+        return Ok(());
+    }
+    std::fs::remove_file(&tmp_path).ok();
+
+    // Try parsing as JSON weight descriptor (genesis bootstrap)
+    if let Ok(desc) = serde_json::from_slice::<WeightDescriptor>(data) {
+        tch::manual_seed(desc.seed);
+        // Re-initialize each tensor in-place with the seeded RNG so all miners
+        // starting from genesis get identical random weights.
+        let device = model.vs.device();
+        tch::no_grad(|| {
+            for (_name, mut tensor) in model.vs.variables() {
+                let size = tensor.size();
+                let fan_in = if size.len() >= 2 { size[1] } else { size[0] };
+                let std = (1.0 / fan_in as f64).sqrt();
+                let new_data = Tensor::randn(&size, (tensor.kind(), device)) * std;
+                let _ = tensor.set_data(&new_data);
+            }
+        });
+        log::info!("Initialized weights from descriptor (seed={})", desc.seed);
+        return Ok(());
+    }
+
+    Err("Unrecognized weight format: not a valid .pt checkpoint or JSON descriptor".into())
 }
 
 /// Save model weights to a byte buffer (for upload to IPFS/content store)

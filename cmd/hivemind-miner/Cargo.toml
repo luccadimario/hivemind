@@ -9,7 +9,7 @@ license = "MIT"
 [dependencies]
 # Deep Learning Backend - Rust bindings for C++ LibTorch
 # Provides CUDA-accelerated tensor operations for neural network training
-tch = "0.17"
+tch = { version = "0.17", features = ["download-libtorch"] }
 
 # Cryptographic hashing for gradient commitment
 sha2 = "0.10"
